@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QtCore/QDeadlineTimer>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QMetaObject>
 #include <QtCore/QObject>
@@ -66,6 +67,7 @@ private:
     void _receiveGpsBenchData(const QByteArray &data);
     void _finishGpsBench(const QString &status, GpsBenchPhase phase = GpsBenchPhase::Idle);
     void _resetGpsBench();
+    void _verifyGpsBenchRecovery();
 
     bool _processANSItext(QByteArray &line);
     void _sendSerialData(const QByteArray &data, bool close = false);
@@ -84,14 +86,25 @@ private:
     GpsBenchPhase _gpsBenchPhase = GpsBenchPhase::Idle;
     QTimer _gpsBenchTimeout;
     QTimer _gpsBenchRefresh;
+    QTimer _gpsBenchVerify;
     QElapsedTimer _gpsBenchDisarmedHeartbeat;
     QElapsedTimer _gpsBenchGroundUpdate;
     QElapsedTimer _gpsBenchPreparedAt;
+    QElapsedTimer _gpsBenchLastFix;     ///< Last GPS_RAW_INT reporting a working receiver
+    bool _gpsBenchOutageSeen = false;
     QByteArray _gpsBenchOutput;
     QString _gpsBenchMarker;
     QString _gpsBenchPort;
     int _gpsBenchBaud = 0;
     QString _gpsBenchStatus;
+
+    /// The onboard shell is shared by all controllers. Closing it kills the pending "gps start",
+    /// so no controller may close it until the bench cycle has finished or this deadline expires.
+    static inline QDeadlineTimer _gpsBenchShellHold;
+    static constexpr int kGpsBenchRunTimeoutMs = 30000;
+    static constexpr int kGpsBenchVerifyDelayMs = 14000;
+    static constexpr int kGpsBenchVerifyRetryMs = 4000;
+    static constexpr int kGpsBenchMinOutageMs = 5000;
 
     static constexpr int kMaxNumLines = 500;    ///< history size (affects CPU load)
 };

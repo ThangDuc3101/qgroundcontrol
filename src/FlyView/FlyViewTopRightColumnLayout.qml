@@ -87,7 +87,7 @@ ColumnLayout {
                 Layout.fillWidth: true
                 text: gpsTestPanel.activeVehicle && gpsTestPanel.activeVehicle.armed
                       ? qsTr("ARMED · test unavailable")
-                      : qsTr("DISARMED · USB bench test")
+                      : qsTr("DISARMED · bench test")
                 opacity: 0.75
                 font.pointSize: ScreenTools.smallFontPointSize
             }
@@ -109,7 +109,7 @@ ColumnLayout {
                 font.pointSize: ScreenTools.smallFontPointSize
                 text: gpsBenchController.gpsBenchStatus.length ? gpsBenchController.gpsBenchStatus
                       : (gpsBenchController.gpsBenchAvailable ? qsTr("Ready to check GPS")
-                                                            : qsTr("Connect PX4 1.14/1.15 by USB. Disarm and keep the vehicle on the ground."))
+                                                            : qsTr("Connect PX4 1.14/1.15. Disarm and keep the vehicle on the ground."))
             }
 
             GridLayout {
