@@ -28,29 +28,36 @@ ColumnLayout {
 
         readonly property real _padding: ScreenTools.defaultFontPixelHeight * 0.65
         readonly property var activeVehicle: QGroundControl.multiVehicleManager.activeVehicle
-        property bool previewGpsOn: true
+        property bool pendingTest: false
 
-        onActiveVehicleChanged: previewGpsOn = true
+        onActiveVehicleChanged: pendingTest = false
 
         QGCPalette { id: gpsPalette }
+        MAVLinkConsoleController { id: gpsBenchController }
 
-        function togglePreviewGps() {
-            if (activeVehicle) {
-                return
-            }
-            if (!previewGpsOn) {
-                previewGpsOn = true
-                return
-            }
+        function startGpsTest() {
             QGroundControl.showMessageDialog(gpsTestPanel,
                                              qsTr("GPS Test"),
-                                             qsTr("Simulate loss of GPS in this preview?"),
+                                             qsTr("Run a 10-second GPS bench test? Keep the vehicle disarmed with propellers removed until GPS recovery is confirmed."),
                                              Dialog.Cancel | Dialog.Ok,
                                              function() {
-                                                 if (!gpsTestPanel.activeVehicle) {
-                                                     gpsTestPanel.previewGpsOn = false
+                                                 if (gpsBenchController.gpsBenchAvailable) {
+                                                     gpsTestPanel.pendingTest = true
+                                                     gpsBenchController.checkGpsBenchStatus()
                                                  }
                                              })
+        }
+
+        Connections {
+            target: gpsBenchController
+            function onGpsBenchChanged() {
+                if (gpsTestPanel.pendingTest && !gpsBenchController.gpsBenchBusy) {
+                    gpsTestPanel.pendingTest = false
+                    if (gpsBenchController.gpsBenchPrepared) {
+                        gpsBenchController.runGpsBenchTest()
+                    }
+                }
+            }
         }
 
         ColumnLayout {
@@ -71,14 +78,16 @@ ColumnLayout {
                     implicitWidth: ScreenTools.defaultFontPixelHeight * 0.55
                     implicitHeight: implicitWidth
                     radius: implicitWidth / 2
-                    color: gpsTestPanel.activeVehicle ? gpsPalette.text
-                           : (gpsTestPanel.previewGpsOn ? gpsPalette.colorGreen : gpsPalette.colorRed)
+                    color: gpsBenchController.gpsBenchBusy ? gpsPalette.colorYellow
+                           : (gpsBenchController.gpsBenchAvailable ? gpsPalette.colorGreen : gpsPalette.text)
                 }
             }
 
             QGCLabel {
                 Layout.fillWidth: true
-                text: gpsTestPanel.activeVehicle ? qsTr("Live telemetry") : qsTr("Preview · simulated")
+                text: gpsTestPanel.activeVehicle && gpsTestPanel.activeVehicle.armed
+                      ? qsTr("ARMED · test unavailable")
+                      : qsTr("DISARMED · USB bench test")
                 opacity: 0.75
                 font.pointSize: ScreenTools.smallFontPointSize
             }
@@ -87,11 +96,20 @@ ColumnLayout {
                 id: gpsTestButton
                 objectName: "gpsTestButton"
                 Layout.fillWidth: true
-                text: gpsTestPanel.activeVehicle ? qsTr("GPS control unavailable")
-                      : (gpsTestPanel.previewGpsOn ? qsTr("GPS ON · turn off") : qsTr("GPS OFF · turn on"))
-                enabled: !gpsTestPanel.activeVehicle
-                primary: !gpsTestPanel.activeVehicle && !gpsTestPanel.previewGpsOn
-                onClicked: gpsTestPanel.togglePreviewGps()
+                text: gpsBenchController.gpsBenchBusy ? qsTr("GPS test running…") : qsTr("GPS OFF · 10 s")
+                enabled: gpsBenchController.gpsBenchAvailable && !gpsBenchController.gpsBenchBusy && !gpsTestPanel.pendingTest
+                primary: enabled
+                onClicked: gpsTestPanel.startGpsTest()
+            }
+
+            QGCLabel {
+                Layout.fillWidth: true
+                Layout.maximumWidth: ScreenTools.defaultFontPixelWidth * 24
+                wrapMode: Text.WordWrap
+                font.pointSize: ScreenTools.smallFontPointSize
+                text: gpsBenchController.gpsBenchStatus.length ? gpsBenchController.gpsBenchStatus
+                      : (gpsBenchController.gpsBenchAvailable ? qsTr("Ready to check GPS")
+                                                            : qsTr("Connect PX4 1.14/1.15 by USB. Disarm and keep the vehicle on the ground."))
             }
 
             GridLayout {
@@ -104,13 +122,13 @@ ColumnLayout {
                 QGCLabel {
                     Layout.alignment: Qt.AlignRight
                     text: gpsTestPanel.activeVehicle ? gpsTestPanel.activeVehicle.gps.lock.enumStringValue
-                          : (gpsTestPanel.previewGpsOn ? qsTr("3D fix") : qsTr("No fix"))
+                          : qsTr("—")
                 }
                 QGCLabel { text: qsTr("Satellites") }
                 QGCLabel {
                     Layout.alignment: Qt.AlignRight
                     text: gpsTestPanel.activeVehicle ? gpsTestPanel.activeVehicle.gps.count.valueString
-                          : (gpsTestPanel.previewGpsOn ? "12" : "0")
+                          : qsTr("—")
                 }
                 QGCLabel { text: qsTr("Flight mode") }
                 QGCLabel {

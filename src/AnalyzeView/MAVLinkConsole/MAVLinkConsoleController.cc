@@ -1,11 +1,15 @@
 #include "MAVLinkConsoleController.h"
 #include "MAVLinkProtocol.h"
 #include "MultiVehicleManager.h"
+#include "PX4FirmwarePlugin.h"
 #include "QGCLoggingCategory.h"
 #include "QGCPalette.h"
+#include "QmlObjectListModel.h"
 #include "Vehicle.h"
 #include "VehicleLinkManager.h"
 
+#include <QtCore/QRegularExpression>
+#include <QtCore/QUuid>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QClipboard>
 
@@ -20,6 +24,13 @@ MAVLinkConsoleController::MAVLinkConsoleController(QObject *parent)
     (void) connect(MultiVehicleManager::instance(), &MultiVehicleManager::activeVehicleChanged, this, &MAVLinkConsoleController::_setActiveVehicle);
 
     _setActiveVehicle(MultiVehicleManager::instance()->activeVehicle());
+
+    _gpsBenchTimeout.setSingleShot(true);
+    connect(&_gpsBenchTimeout, &QTimer::timeout, this, [this]() {
+        _finishGpsBench(tr("No confirmed response. Verify GPS status before proceeding."));
+    });
+    connect(&_gpsBenchRefresh, &QTimer::timeout, this, &MAVLinkConsoleController::gpsBenchChanged);
+    _gpsBenchRefresh.start(1000);
 }
 
 MAVLinkConsoleController::~MAVLinkConsoleController()
@@ -49,6 +60,156 @@ void MAVLinkConsoleController::sendCommand(const QString &command)
     _cursorHomePos = -1;
 }
 
+bool MAVLinkConsoleController::gpsBenchAvailable() const
+{
+#ifdef QGC_NO_SERIAL_LINK
+    return false;
+#else
+    const auto *manager = MultiVehicleManager::instance();
+    if (!_vehicle || manager->activeVehicle() != _vehicle || manager->vehicles()->count() != 1
+        || !_vehicle->isInitialConnectComplete() || _vehicle->armed() || _vehicle->flying()
+        || !qobject_cast<PX4FirmwarePlugin *>(_vehicle->firmwarePlugin())
+        || _vehicle->firmwareMajorVersion() != 1
+        || (_vehicle->firmwareMinorVersion() != 14 && _vehicle->firmwareMinorVersion() != 15)
+        || !_gpsBenchDisarmedHeartbeat.isValid() || _gpsBenchDisarmedHeartbeat.elapsed() > 3000
+        || !_gpsBenchGroundUpdate.isValid() || _gpsBenchGroundUpdate.elapsed() > 3000) {
+        return false;
+    }
+
+    const auto *linkManager = _vehicle->vehicleLinkManager();
+    if (!linkManager || linkManager->communicationLost() || !linkManager->communicationLostEnabled()) {
+        return false;
+    }
+
+    const auto link = linkManager->primaryLink().lock();
+    return link && link->isConnected() && link->isSecureConnection()
+           && link->linkConfiguration()->type() == LinkConfiguration::TypeSerial;
+#endif
+}
+
+bool MAVLinkConsoleController::gpsBenchPrepared() const
+{
+    return _gpsBenchPhase == GpsBenchPhase::Prepared && gpsBenchAvailable()
+           && _gpsBenchPreparedAt.isValid() && _gpsBenchPreparedAt.elapsed() < 30000;
+}
+
+bool MAVLinkConsoleController::gpsBenchBusy() const
+{
+    return _gpsBenchPhase == GpsBenchPhase::Checking || _gpsBenchPhase == GpsBenchPhase::Running;
+}
+
+void MAVLinkConsoleController::checkGpsBenchStatus()
+{
+    if (!gpsBenchAvailable() || gpsBenchBusy()) {
+        return;
+    }
+
+    _resetGpsBench();
+    _gpsBenchPhase = GpsBenchPhase::Checking;
+    _gpsBenchStatus = tr("Checking GPS driver and shell...");
+    _gpsBenchMarker = QStringLiteral("QGC_CHECK_%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(8));
+    _gpsBenchTimeout.start(12000);
+    emit gpsBenchChanged();
+    sendCommand(QStringLiteral("gps status\nsleep 1; echo %1").arg(_gpsBenchMarker));
+}
+
+void MAVLinkConsoleController::runGpsBenchTest()
+{
+    if (!gpsBenchPrepared()) {
+        return;
+    }
+
+    _gpsBenchPhase = GpsBenchPhase::Running;
+    _gpsBenchOutput.clear();
+    _gpsBenchMarker = QStringLiteral("QGC_DONE_%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(8));
+    _gpsBenchStatus = tr("10-second bench cycle requested. Wait for recovery confirmation.");
+    _gpsBenchTimeout.start(30000);
+    emit gpsBenchChanged();
+
+    // Execute the bounded cycle in the onboard shell so recovery does not
+    // depend on another GCS click or a local timer.
+    const QString command = QStringLiteral("gps stop; sleep 10; gps start -d %1 -b %2 -p ubx\nsleep 2; gps status\necho %3")
+                            .arg(_gpsBenchPort).arg(_gpsBenchBaud).arg(_gpsBenchMarker);
+    sendCommand(command);
+}
+
+void MAVLinkConsoleController::_resetGpsBench()
+{
+    _gpsBenchTimeout.stop();
+    _gpsBenchPhase = GpsBenchPhase::Idle;
+    _gpsBenchOutput.clear();
+    _gpsBenchMarker.clear();
+    _gpsBenchPort.clear();
+    _gpsBenchBaud = 0;
+    _gpsBenchPreparedAt.invalidate();
+    _gpsBenchStatus.clear();
+}
+
+void MAVLinkConsoleController::_finishGpsBench(const QString &status, GpsBenchPhase phase)
+{
+    _gpsBenchTimeout.stop();
+    _gpsBenchPhase = phase;
+    _gpsBenchStatus = status;
+    _gpsBenchOutput.clear();
+    _gpsBenchMarker.clear();
+    emit gpsBenchChanged();
+}
+
+void MAVLinkConsoleController::_receiveGpsBenchData(const QByteArray &data)
+{
+    if (!gpsBenchBusy()) {
+        return;
+    }
+
+    _gpsBenchOutput += data;
+    if (_gpsBenchOutput.size() > 32768) {
+        _finishGpsBench(tr("Unexpected shell response. Verify GPS status."));
+        return;
+    }
+
+    QString output = QString::fromUtf8(_gpsBenchOutput);
+    static const QRegularExpression ansi(QStringLiteral("\\x1b\\[[0-?]*[ -/]*[@-~]"));
+    output.remove(ansi);
+    output.remove(QLatin1Char('\r'));
+    const QRegularExpression marker(QStringLiteral("(?:^|\\n)%1(?:\\n|$)")
+                                        .arg(QRegularExpression::escape(_gpsBenchMarker)));
+    if (!marker.match(output).hasMatch()) {
+        return;
+    }
+
+    static const QRegularExpression statusPattern(QStringLiteral(
+        "status:\\s*(OK|NOT OK)\\s*,\\s*port:\\s*(/dev/ttyS[0-9]+)\\s*,\\s*baudrate:\\s*([0-9]+)"));
+    const auto status = statusPattern.match(output);
+    const bool singleUbx = output.contains(QStringLiteral("Main GPS"))
+        && output.contains(QStringLiteral("protocol: UBX"))
+        && !output.contains(QStringLiteral("Secondary GPS"));
+    const bool shellError = output.contains(QStringLiteral("command not found"), Qt::CaseInsensitive)
+        || output.contains(QStringLiteral("syntax error"), Qt::CaseInsensitive);
+
+    if (_gpsBenchPhase == GpsBenchPhase::Checking) {
+        if (!gpsBenchAvailable() || !singleUbx || !status.hasMatch()
+            || status.captured(1) != QStringLiteral("OK") || shellError) {
+            _finishGpsBench(tr("A healthy single UBX serial GPS could not be verified."));
+            return;
+        }
+        bool validBaud = false;
+        const int baud = status.captured(3).toInt(&validBaud);
+        if (!validBaud || baud <= 0 || baud > 3000000) {
+            _finishGpsBench(tr("GPS recovery baud rate could not be verified."));
+            return;
+        }
+        _gpsBenchPort = status.captured(2);
+        _gpsBenchBaud = baud;
+        _gpsBenchPreparedAt.start();
+        _finishGpsBench(tr("GPS driver verified. Ready for the disarmed bench cycle."), GpsBenchPhase::Prepared);
+    } else {
+        const bool recovered = singleUbx && status.hasMatch()
+            && status.captured(2) == _gpsBenchPort && !shellError;
+        _finishGpsBench(recovered ? tr("GPS driver responds again. Check GPS fix below.")
+                                  : tr("GPS recovery not confirmed. Check hardware before proceeding."));
+    }
+}
+
 QString MAVLinkConsoleController::handleClipboard(const QString &command_pre)
 {
     QString clipboardData = command_pre + QGuiApplication::clipboard()->text();
@@ -71,6 +232,10 @@ void MAVLinkConsoleController::_setActiveVehicle(Vehicle *vehicle)
     _connections.clear();
 
     _vehicle = vehicle;
+    _resetGpsBench();
+    _gpsBenchGroundUpdate.invalidate();
+    _gpsBenchDisarmedHeartbeat.invalidate();
+    emit gpsBenchChanged();
     if (_vehicle) {
         _incomingBuffer.clear();
         // Reset the model
@@ -79,6 +244,34 @@ void MAVLinkConsoleController::_setActiveVehicle(Vehicle *vehicle)
         _cursorX = 0;
         _cursorHomePos = -1;
         _connections << connect(_vehicle, &Vehicle::mavlinkSerialControl, this, &MAVLinkConsoleController::_receiveData);
+        _connections << connect(_vehicle, &Vehicle::mavlinkMessageReceived, this, [this](const mavlink_message_t &message) {
+            if (!_vehicle || message.compid != _vehicle->defaultComponentId()) {
+                return;
+            }
+            if (message.msgid == MAVLINK_MSG_ID_HEARTBEAT) {
+                mavlink_heartbeat_t heartbeat;
+                mavlink_msg_heartbeat_decode(&message, &heartbeat);
+                if ((heartbeat.base_mode & MAV_MODE_FLAG_SAFETY_ARMED) == 0) {
+                    _gpsBenchDisarmedHeartbeat.start();
+                } else {
+                    _gpsBenchDisarmedHeartbeat.invalidate();
+                    if (_gpsBenchPhase == GpsBenchPhase::Prepared) {
+                        _finishGpsBench(tr("Vehicle armed. Check GPS again after disarming."));
+                    }
+                }
+            } else if (message.msgid == MAVLINK_MSG_ID_EXTENDED_SYS_STATE) {
+                mavlink_extended_sys_state_t state;
+                mavlink_msg_extended_sys_state_decode(&message, &state);
+                if (state.landed_state == MAV_LANDED_STATE_ON_GROUND) {
+                    _gpsBenchGroundUpdate.start();
+                } else {
+                    _gpsBenchGroundUpdate.invalidate();
+                }
+            } else {
+                return;
+            }
+            emit gpsBenchChanged();
+        });
     }
 }
 
@@ -89,6 +282,8 @@ void MAVLinkConsoleController::_receiveData(uint8_t device, uint8_t flags, uint1
     if (device != SERIAL_CONTROL_DEV_SHELL) {
         return;
     }
+
+    _receiveGpsBenchData(data);
 
     // Append incoming data and parse for ANSI codes
     (void) _incomingBuffer.append(data);

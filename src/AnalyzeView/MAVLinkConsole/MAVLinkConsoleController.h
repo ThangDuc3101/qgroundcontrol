@@ -1,9 +1,11 @@
 #pragma once
 
+#include <QtCore/QElapsedTimer>
 #include <QtCore/QMetaObject>
 #include <QtCore/QObject>
 #include <QtCore/QString>
 #include <QtCore/QStringListModel>
+#include <QtCore/QTimer>
 #include <QtQmlIntegration/QtQmlIntegration>
 
 class QGCPalette;
@@ -15,6 +17,10 @@ class MAVLinkConsoleController : public QStringListModel
     QML_ELEMENT
     Q_MOC_INCLUDE("Vehicle.h")
     Q_PROPERTY(QString text READ _getText CONSTANT)
+    Q_PROPERTY(bool gpsBenchAvailable READ gpsBenchAvailable NOTIFY gpsBenchChanged)
+    Q_PROPERTY(bool gpsBenchPrepared READ gpsBenchPrepared NOTIFY gpsBenchChanged)
+    Q_PROPERTY(bool gpsBenchBusy READ gpsBenchBusy NOTIFY gpsBenchChanged)
+    Q_PROPERTY(QString gpsBenchStatus READ gpsBenchStatus NOTIFY gpsBenchChanged)
 
     class CommandHistory
     {
@@ -34,6 +40,12 @@ public:
     ~MAVLinkConsoleController();
 
     Q_INVOKABLE void sendCommand(const QString &command);
+    Q_INVOKABLE void checkGpsBenchStatus();
+    Q_INVOKABLE void runGpsBenchTest();
+    bool gpsBenchAvailable() const;
+    bool gpsBenchPrepared() const;
+    bool gpsBenchBusy() const;
+    QString gpsBenchStatus() const { return _gpsBenchStatus; }
     Q_INVOKABLE QString historyUp(const QString &current) { return _history.up(current); }
     Q_INVOKABLE QString historyDown(const QString &current) { return _history.down(current); }
 
@@ -42,11 +54,19 @@ public:
     ///     @return last line of the clipboard data
     Q_INVOKABLE QString handleClipboard(const QString &command_pre);
 
+signals:
+    void gpsBenchChanged();
+
 private slots:
     void _setActiveVehicle(Vehicle *vehicle);
     void _receiveData(uint8_t device, uint8_t flags, uint16_t timeout, uint32_t baudrate, const QByteArray &data);
 
 private:
+    enum class GpsBenchPhase { Idle, Checking, Prepared, Running };
+    void _receiveGpsBenchData(const QByteArray &data);
+    void _finishGpsBench(const QString &status, GpsBenchPhase phase = GpsBenchPhase::Idle);
+    void _resetGpsBench();
+
     bool _processANSItext(QByteArray &line);
     void _sendSerialData(const QByteArray &data, bool close = false);
     void _writeLine(int line, const QByteArray &text);
@@ -61,6 +81,17 @@ private:
     QList<QMetaObject::Connection> _connections;
     CommandHistory _history;
     Vehicle *_vehicle = nullptr;
+    GpsBenchPhase _gpsBenchPhase = GpsBenchPhase::Idle;
+    QTimer _gpsBenchTimeout;
+    QTimer _gpsBenchRefresh;
+    QElapsedTimer _gpsBenchDisarmedHeartbeat;
+    QElapsedTimer _gpsBenchGroundUpdate;
+    QElapsedTimer _gpsBenchPreparedAt;
+    QByteArray _gpsBenchOutput;
+    QString _gpsBenchMarker;
+    QString _gpsBenchPort;
+    int _gpsBenchBaud = 0;
+    QString _gpsBenchStatus;
 
     static constexpr int kMaxNumLines = 500;    ///< history size (affects CPU load)
 };
