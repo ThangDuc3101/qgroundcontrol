@@ -1,4 +1,4 @@
-name: UniRC7 Detection APK
+name: UniRC7 GPS Test APK
 
 on:
   push:
@@ -73,8 +73,8 @@ jobs:
             -DQT_HOST_PATH=${{ steps.setup.outputs.host_qt_root_dir }}
             -DQT_ANDROID_ABIS=${{ env.QT_ANDROID_ABIS }}
             -DQT_ANDROID_SIGN_APK=ON
-            -DQGC_APP_NAME=QGroundControlDetection
-            -DQGC_ANDROID_PACKAGE_NAME=org.mavlink.qgroundcontrol.detection
+            -DQGC_APP_NAME=QGroundControlGpsTest
+            -DQGC_ANDROID_PACKAGE_NAME=org.mavlink.qgroundcontrol.detection.gpstest
             -DQGC_ENABLE_GST_VIDEOSTREAMING=ON
 
       - name: Build Android APK
@@ -98,12 +98,12 @@ jobs:
             find "$RUNNER_TEMP/build" -name '*.apk' -print
             exit 1
           fi
-          apk="$RUNNER_TEMP/apk/QGroundControl-Detection-UniRC7-arm64.apk"
+          apk="$RUNNER_TEMP/apk/QGroundControl-GPS-Test-UniRC7-arm64.apk"
           cp "${apks[0]}" "$apk"
           tools="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
           "$tools/apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/apk/signature.txt"
           "$tools/aapt" dump badging "$apk" | tee "$RUNNER_TEMP/apk/badging.txt"
-          grep -q "package: name='org.mavlink.qgroundcontrol.detection'" "$RUNNER_TEMP/apk/badging.txt"
+          grep -q "package: name='org.mavlink.qgroundcontrol.detection.gpstest'" "$RUNNER_TEMP/apk/badging.txt"
           grep -q "'arm64-v8a'" "$RUNNER_TEMP/apk/badging.txt"
           git rev-parse HEAD > "$RUNNER_TEMP/apk/source-commit.txt"
           cd "$RUNNER_TEMP/apk"
@@ -112,7 +112,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v7
         with:
-          name: QGroundControl-Detection-UniRC7-arm64
+          name: QGroundControl-GPS-Test-UniRC7-arm64
           path: ${{ runner.temp }}/apk/
           if-no-files-found: error
           retention-days: 30
