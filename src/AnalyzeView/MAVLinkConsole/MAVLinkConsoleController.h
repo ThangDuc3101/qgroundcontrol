@@ -87,8 +87,7 @@ private:
     QTimer _gpsBenchTimeout;
     QTimer _gpsBenchRefresh;
     QTimer _gpsBenchVerify;
-    QElapsedTimer _gpsBenchDisarmedHeartbeat;
-    QElapsedTimer _gpsBenchGroundUpdate;
+    QElapsedTimer _gpsBenchHeartbeat;
     QElapsedTimer _gpsBenchPreparedAt;
     QElapsedTimer _gpsBenchLastFix;     ///< Last GPS_RAW_INT reporting a working receiver
     bool _gpsBenchOutageSeen = false;

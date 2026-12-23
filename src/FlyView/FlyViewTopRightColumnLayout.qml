@@ -54,7 +54,9 @@ ColumnLayout {
         function startGpsTest() {
             QGroundControl.showMessageDialog(gpsTestPanel,
                                              qsTr("GPS Test"),
-                                             qsTr("Run a 10-second GPS bench test? Keep the vehicle disarmed with propellers removed until GPS recovery is confirmed."),
+                                             activeVehicle && activeVehicle.armed
+                                                 ? qsTr("VEHICLE IS ARMED. Stop GPS for 10 seconds? Position, Hold and Return will not be available and the vehicle may drift or descend. GPS cannot be restored early and might not recover. Keep the RC transmitter in hand and be ready to fly in Altitude or Stabilized mode.")
+                                                 : qsTr("Run a 10-second GPS bench test? Keep propellers removed until GPS recovery is confirmed."),
                                              Dialog.Cancel | Dialog.Ok,
                                              function() {
                                                  if (gpsBenchController.gpsBenchAvailable) {
@@ -102,7 +104,7 @@ ColumnLayout {
             QGCLabel {
                 Layout.fillWidth: true
                 text: gpsTestPanel.activeVehicle && gpsTestPanel.activeVehicle.armed
-                      ? qsTr("ARMED · test unavailable")
+                      ? qsTr("ARMED · in-flight test")
                       : qsTr("DISARMED · bench test")
                 opacity: 0.75
                 font.pointSize: ScreenTools.smallFontPointSize
@@ -153,7 +155,7 @@ ColumnLayout {
                 font.pointSize: ScreenTools.smallFontPointSize
                 text: gpsBenchController.gpsBenchStatus.length ? gpsBenchController.gpsBenchStatus
                       : (gpsBenchController.gpsBenchAvailable ? qsTr("Ready to check GPS")
-                                                            : qsTr("Connect PX4 1.14/1.15. Disarm and keep the vehicle on the ground."))
+                                                            : qsTr("Connect one vehicle running PX4 1.14/1.15."))
             }
 
             GridLayout {
