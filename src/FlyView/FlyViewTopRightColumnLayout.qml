@@ -35,6 +35,22 @@ ColumnLayout {
         QGCPalette { id: gpsPalette }
         MAVLinkConsoleController { id: gpsBenchController }
 
+        readonly property var vehicleManager: QGroundControl.multiVehicleManager
+
+        function startDatalinkTest() {
+            const reason = vehicleManager.datalinkTestBlockReason()
+            if (reason.length) {
+                QGroundControl.showMessageDialog(gpsTestPanel, qsTr("Datalink Test"), reason)
+                return
+            }
+            QGroundControl.showMessageDialog(gpsTestPanel,
+                                             qsTr("Datalink Test"),
+                                             qsTr("Simulate a datalink loss for %1 seconds? The vehicle will perform: %2. Keep the RC transmitter in hand, close other ground stations, and be ready to switch flight modes.")
+                                                 .arg(vehicleManager.datalinkTestDurationSecs()).arg(vehicleManager.datalinkTestAction()),
+                                             Dialog.Cancel | Dialog.Ok,
+                                             function() { gpsTestPanel.vehicleManager.startDatalinkTest() })
+        }
+
         function startGpsTest() {
             QGroundControl.showMessageDialog(gpsTestPanel,
                                              qsTr("GPS Test"),
@@ -98,8 +114,36 @@ ColumnLayout {
                 Layout.fillWidth: true
                 text: gpsBenchController.gpsBenchBusy ? qsTr("GPS test running…") : qsTr("GPS OFF · 10 s")
                 enabled: gpsBenchController.gpsBenchAvailable && !gpsBenchController.gpsBenchBusy && !gpsTestPanel.pendingTest
+                         && !gpsTestPanel.vehicleManager.datalinkTestActive
                 primary: enabled
                 onClicked: gpsTestPanel.startGpsTest()
+            }
+
+            QGCButton {
+                objectName: "datalinkTestButton"
+                Layout.fillWidth: true
+                text: gpsTestPanel.vehicleManager.datalinkTestActive
+                      ? qsTr("RESTORE DATALINK · %1 s").arg(gpsTestPanel.vehicleManager.datalinkTestSecsRemaining)
+                      : qsTr("DATALINK OFF")
+                enabled: gpsTestPanel.vehicleManager.datalinkTestActive
+                         || (gpsTestPanel.vehicleManager.parameterReadyVehicleAvailable && !gpsBenchController.gpsBenchBusy && !gpsTestPanel.pendingTest)
+                primary: gpsTestPanel.vehicleManager.datalinkTestActive
+                onClicked: {
+                    if (gpsTestPanel.vehicleManager.datalinkTestActive) {
+                        gpsTestPanel.vehicleManager.stopDatalinkTest()
+                    } else {
+                        gpsTestPanel.startDatalinkTest()
+                    }
+                }
+            }
+
+            QGCLabel {
+                Layout.fillWidth: true
+                Layout.maximumWidth: ScreenTools.defaultFontPixelWidth * 24
+                wrapMode: Text.WordWrap
+                font.pointSize: ScreenTools.smallFontPointSize
+                visible: text.length > 0
+                text: gpsTestPanel.vehicleManager.datalinkTestStatus
             }
 
             QGCLabel {

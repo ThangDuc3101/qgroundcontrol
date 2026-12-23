@@ -1,4 +1,5 @@
 #include "MultiVehicleManager.h"
+#include "Fact.h"
 #include "MAVLinkProtocol.h"
 #include "AppMessages.h"
 #include "ParameterManager.h"
@@ -19,6 +20,7 @@
 #endif
 #include "QGCLoggingCategory.h"
 
+#include <QtCore/QtMath>
 #include <QtCore/QApplicationStatic>
 #include <QtCore/QTimer>
 
@@ -59,6 +61,9 @@ void MultiVehicleManager::init()
     _gcsHeartbeatTimer->setSingleShot(false);
     (void) connect(_gcsHeartbeatTimer, &QTimer::timeout, this, &MultiVehicleManager::_sendGCSHeartbeat);
     _gcsHeartbeatTimer->start();
+
+    // Never carry a paused heartbeat over to another vehicle
+    (void) connect(this, &MultiVehicleManager::activeVehicleChanged, this, &MultiVehicleManager::stopDatalinkTest);
 
     _initialized = true;
 }
@@ -264,8 +269,132 @@ void MultiVehicleManager::_vehicleParametersReadyChanged(bool parametersReady)
     }
 }
 
+QString MultiVehicleManager::datalinkTestBlockReason() const
+{
+    if (!_activeVehicle || (_vehicles->count() != 1)) {
+        return tr("Connect exactly one vehicle.");
+    }
+    if (!SettingsManager::instance()->mavlinkSettings()->sendGCSHeartbeat()->rawValue().toBool()) {
+        return tr("GCS heartbeats are turned off in the telemetry settings.");
+    }
+
+    ParameterManager *const parameterManager = _activeVehicle->parameterManager();
+    if (!parameterManager->parametersReady()) {
+        return tr("Wait for the vehicle parameters to load.");
+    }
+    if (!parameterManager->parameterExists(ParameterManager::defaultComponentId, QStringLiteral("NAV_DLL_ACT"))
+        || !parameterManager->parameterExists(ParameterManager::defaultComponentId, QStringLiteral("COM_DL_LOSS_T"))) {
+        return tr("This firmware does not support the datalink loss test.");
+    }
+
+    // Only allow Hold, Return and Land. The remaining actions stop the motors or do nothing.
+    const int action = parameterManager->getParameter(ParameterManager::defaultComponentId, QStringLiteral("NAV_DLL_ACT"))->rawValue().toInt();
+    if (action == 0) {
+        return tr("Datalink loss failsafe is disabled. Set NAV_DLL_ACT to Hold or Return first.");
+    }
+    if ((action < 1) || (action > 3)) {
+        return tr("NAV_DLL_ACT would stop the motors. Set it to Hold or Return first.");
+    }
+
+    return QString();
+}
+
+int MultiVehicleManager::datalinkTestDurationSecs() const
+{
+    if (!datalinkTestBlockReason().isEmpty()) {
+        return 0;
+    }
+
+    ParameterManager *const parameterManager = _activeVehicle->parameterManager();
+    double secs = parameterManager->getParameter(ParameterManager::defaultComponentId, QStringLiteral("COM_DL_LOSS_T"))->rawValue().toDouble();
+    if (parameterManager->parameterExists(ParameterManager::defaultComponentId, QStringLiteral("COM_FAIL_ACT_T"))) {
+        secs += parameterManager->getParameter(ParameterManager::defaultComponentId, QStringLiteral("COM_FAIL_ACT_T"))->rawValue().toDouble();
+    }
+    return qCeil(secs) + kDatalinkTestMarginSecs;
+}
+
+QString MultiVehicleManager::datalinkTestAction() const
+{
+    if (!datalinkTestBlockReason().isEmpty()) {
+        return QString();
+    }
+    return _activeVehicle->parameterManager()->getParameter(ParameterManager::defaultComponentId, QStringLiteral("NAV_DLL_ACT"))->enumStringValue();
+}
+
+int MultiVehicleManager::datalinkTestSecsRemaining() const
+{
+    return _datalinkTestActive ? qCeil(_datalinkTestDeadline.remainingTime() / 1000.0) : 0;
+}
+
+void MultiVehicleManager::startDatalinkTest()
+{
+    const int secs = datalinkTestDurationSecs();
+    if (_datalinkTestActive || (secs <= 0)) {
+        return;
+    }
+
+    qCDebug(MultiVehicleManagerLog) << "Pausing GCS heartbeats for" << secs << "seconds";
+    _datalinkTestDeadline.setRemainingTime(secs * 1000);
+    _datalinkTestActive = true;
+    _datalinkTestSawNormal = false;
+    _datalinkTestFailsafeSeen = false;
+    _datalinkTestElapsed.start();
+    _datalinkTestStatus = tr("Heartbeats paused. Waiting for the vehicle to report failsafe.");
+
+    // Telemetry keeps arriving during the test, so the vehicle itself confirms the loss: PX4 reports
+    // MAV_STATE_CRITICAL while armed in failsafe.
+    Vehicle *const vehicle = _activeVehicle;
+    _datalinkTestConnection = connect(vehicle, &Vehicle::mavlinkMessageReceived, this, [this, vehicle](const mavlink_message_t &message) {
+        if ((message.msgid != MAVLINK_MSG_ID_HEARTBEAT) || (message.compid != vehicle->defaultComponentId())) {
+            return;
+        }
+        mavlink_heartbeat_t heartbeat;
+        mavlink_msg_heartbeat_decode(&message, &heartbeat);
+        if ((heartbeat.base_mode & MAV_MODE_FLAG_SAFETY_ARMED) == 0) {
+            return;
+        }
+        if (heartbeat.system_status != MAV_STATE_CRITICAL) {
+            _datalinkTestSawNormal = true;
+        } else if (_datalinkTestSawNormal && !_datalinkTestFailsafeSeen) {
+            _datalinkTestFailsafeSeen = true;
+            _datalinkTestStatus = tr("FAILSAFE reported after %1 s.").arg(_datalinkTestElapsed.elapsed() / 1000);
+            emit datalinkTestChanged();
+        }
+    });
+    emit datalinkTestChanged();
+}
+
+void MultiVehicleManager::stopDatalinkTest()
+{
+    if (!_datalinkTestActive) {
+        return;
+    }
+
+    qCDebug(MultiVehicleManagerLog) << "Resuming GCS heartbeats";
+    _datalinkTestActive = false;
+    (void) disconnect(_datalinkTestConnection);
+    if (_datalinkTestFailsafeSeen) {
+        _datalinkTestStatus += QLatin1Char(' ') + tr("Heartbeats resumed. Check the flight mode.");
+    } else if (_datalinkTestSawNormal) {
+        _datalinkTestStatus = tr("Heartbeats resumed. NO failsafe was reported. Check for another ground station.");
+    } else {
+        _datalinkTestStatus = tr("Heartbeats resumed. Failsafe can only be confirmed while armed.");
+    }
+    emit datalinkTestChanged();
+    _sendGCSHeartbeat();
+}
+
 void MultiVehicleManager::_sendGCSHeartbeat()
 {
+    if (_datalinkTestActive) {
+        if (_datalinkTestDeadline.hasExpired()) {
+            stopDatalinkTest();
+        } else {
+            emit datalinkTestChanged();
+        }
+        return;
+    }
+
     if (!SettingsManager::instance()->mavlinkSettings()->sendGCSHeartbeat()->rawValue().toBool()) {
         return;
     }
