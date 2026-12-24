@@ -1,4 +1,5 @@
 #include "MAVLinkConsoleController.h"
+#include "AudioOutput.h"
 #include "MAVLinkProtocol.h"
 #include "MultiVehicleManager.h"
 #include "ParameterManager.h"
@@ -33,6 +34,8 @@ MAVLinkConsoleController::MAVLinkConsoleController(QObject *parent)
         _setGpsBenchPhase(GpsBenchPhase::Idle, tr("No response from the GPS driver check. GPS was not turned off."));
     });
     connect(&_gpsBenchRetry, &QTimer::timeout, this, &MAVLinkConsoleController::_sendGpsBenchCommand);
+    _gpsCountdown.setTimerType(Qt::PreciseTimer);
+    connect(&_gpsCountdown, &QTimer::timeout, this, &MAVLinkConsoleController::_updateGpsCountdown);
     connect(&_gpsBenchRefresh, &QTimer::timeout, this, &MAVLinkConsoleController::gpsBenchChanged);
     _gpsBenchRefresh.start(1000);
 }
@@ -68,25 +71,36 @@ void MAVLinkConsoleController::sendCommand(const QString &command)
     _cursorHomePos = -1;
 }
 
-bool MAVLinkConsoleController::gpsBenchAvailable() const
+QString MAVLinkConsoleController::gpsBenchBlockReason() const
 {
     const auto *manager = MultiVehicleManager::instance();
-    if (!_vehicle || manager->activeVehicle() != _vehicle || manager->vehicles()->count() != 1
-        || !_vehicle->isInitialConnectComplete()
-        || !qobject_cast<PX4FirmwarePlugin *>(_vehicle->firmwarePlugin())
-        || _vehicle->firmwareMajorVersion() != 1
-        || (_vehicle->firmwareMinorVersion() != 14 && _vehicle->firmwareMinorVersion() != 15)
-        || !_gpsBenchHeartbeat.isValid() || _gpsBenchHeartbeat.elapsed() > 3000) {
-        return false;
+    if (!_vehicle || manager->activeVehicle() != _vehicle || manager->vehicles()->count() != 1) {
+        return tr("Connect exactly one vehicle.");
+    }
+    if (!_vehicle->isInitialConnectComplete()) {
+        return tr("Wait for the vehicle to finish connecting.");
+    }
+    if (!qobject_cast<PX4FirmwarePlugin *>(_vehicle->firmwarePlugin())) {
+        return tr("Only PX4 is supported.");
+    }
+    // Releases whose GPS driver commands and status output were checked
+    static const QList<int> supportedMinorVersions = {14, 15, 17};
+    if (_vehicle->firmwareMajorVersion() != 1 || !supportedMinorVersions.contains(_vehicle->firmwareMinorVersion())) {
+        return tr("PX4 %1.%2 is not supported, only 1.14, 1.15 and 1.17.")
+            .arg(_vehicle->firmwareMajorVersion()).arg(_vehicle->firmwareMinorVersion());
     }
 
+    const QString noConnection = tr("No live connection to the vehicle.");
     const auto *linkManager = _vehicle->vehicleLinkManager();
-    if (!linkManager || linkManager->communicationLost() || !linkManager->communicationLostEnabled()) {
-        return false;
+    if (!_gpsBenchHeartbeat.isValid() || _gpsBenchHeartbeat.elapsed() > 3000
+        || !linkManager || linkManager->communicationLost() || !linkManager->communicationLostEnabled()) {
+        return noConnection;
     }
-
     const auto link = linkManager->primaryLink().lock();
-    return link && link->isConnected() && !link->isLogReplay() && !link->linkConfiguration()->isHighLatency();
+    if (!link || !link->isConnected() || link->isLogReplay() || link->linkConfiguration()->isHighLatency()) {
+        return noConnection;
+    }
+    return QString();
 }
 
 QString MAVLinkConsoleController::gpsOffWarning() const
@@ -131,7 +145,7 @@ void MAVLinkConsoleController::turnGpsOff()
     _setGpsBenchPhase(GpsBenchPhase::Checking, tr("Checking GPS driver..."));
     _gpsBenchVehicleId = _vehicle->id();
     _gpsBenchTimeout.start(kGpsBenchCheckTimeoutMs);
-    sendCommand(QStringLiteral("\ngps status; echo %1").arg(_gpsBenchMarker));
+    sendCommand(QStringLiteral("\ngps status\necho %1").arg(_gpsBenchMarker));
 }
 
 void MAVLinkConsoleController::turnGpsOn()
@@ -145,18 +159,36 @@ void MAVLinkConsoleController::turnGpsOn()
     _sendGpsBenchCommand();
 }
 
+void MAVLinkConsoleController::_updateGpsCountdown()
+{
+    const bool wasRequested = gpsOnRequested();
+    // Elapsed time instead of counted ticks: ticks are missed while the application is suspended
+    _gpsAutoOnSecs = qMax(0, kGpsAutoOnSecs - qRound(_gpsOffElapsed.elapsed() / 1000.));
+
+    if (_gpsAutoOnSecs == 0) {
+        // Repeated until confirmed, so this also works if the vehicle is only reachable again later
+        turnGpsOn();
+        _gpsBenchStatus = tr("GPS was OFF for %1 s. Turning it on automatically, waiting for confirmation...").arg(kGpsAutoOnSecs);
+    } else if (!wasRequested && gpsOnRequested()) {
+        AudioOutput::instance()->say(tr("Turn GPS on now"));
+    }
+    emit gpsBenchChanged();
+}
+
 void MAVLinkConsoleController::_sendGpsBenchCommand()
 {
     // Commands may be lost on a radio link. Both are safe to repeat: PX4 rejects "gps start" if the
     // driver is running and "gps stop" if it is not. The leading newline flushes any partial line.
+    // One command per line: after a failed command, such as "gps status" of a stopped driver, NSH skips the
+    // rest of a line joined with ";" and the marker would never be printed.
     if (!_vehicle) {
         return;
     }
     if (_gpsBenchPhase == GpsBenchPhase::TurningOff) {
-        sendCommand(QStringLiteral("\ngps stop; gps status; echo %1").arg(_gpsBenchMarker));
+        sendCommand(QStringLiteral("\ngps stop\ngps status\necho %1").arg(_gpsBenchMarker));
     } else if (_gpsBenchPhase == GpsBenchPhase::TurningOn) {
         sendCommand(QStringLiteral("\ngps start -d %1 -b %2 -p ubx").arg(_gpsBenchPort).arg(_gpsBenchBaud));
-        sendCommand(QStringLiteral("\ngps status; echo %1").arg(_gpsBenchMarker));
+        sendCommand(QStringLiteral("\ngps status\necho %1").arg(_gpsBenchMarker));
     }
 }
 
@@ -165,6 +197,9 @@ void MAVLinkConsoleController::_setGpsBenchPhase(GpsBenchPhase phase, const QStr
     _gpsBenchTimeout.stop();
     _gpsBenchRetry.stop();
     _gpsBenchPhase = phase;
+    if (!gpsOff()) {
+        _gpsCountdown.stop();
+    }
     _gpsBenchStatus = status;
     _gpsBenchOutput.clear();
     // A new marker per phase keeps late responses from being taken for the current one
@@ -214,6 +249,8 @@ void MAVLinkConsoleController::_receiveGpsBenchData(const QByteArray &data)
         _gpsOffSawNormal = false;
         _gpsOffFailsafeSeen = false;
         _gpsOffElapsed.start();
+        _gpsAutoOnSecs = kGpsAutoOnSecs;
+        _gpsCountdown.start(1000);
         _setGpsBenchPhase(GpsBenchPhase::TurningOff, tr("Turning GPS off. Waiting for confirmation..."));
         _gpsBenchRetry.start(kGpsBenchRetryMs);
         _sendGpsBenchCommand();
@@ -291,7 +328,7 @@ void MAVLinkConsoleController::_setActiveVehicle(Vehicle *vehicle)
     if (gpsNeedsRestore && (!_vehicle || _vehicle->id() == _gpsBenchVehicleId)) {
         // Keep the state so GPS can still be turned on after a reconnect
         if (!_vehicle) {
-            _gpsBenchStatus = tr("Vehicle disconnected while GPS is off. Reconnect to turn GPS on.");
+            _gpsBenchStatus = tr("Vehicle disconnected while GPS is off. Reconnect: GPS is then turned on.");
         } else if (gpsOff()) {
             _gpsBenchStatus = tr("Vehicle reconnected. GPS was turned OFF, turn it on again.");
         } else {

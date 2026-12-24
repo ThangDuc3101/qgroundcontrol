@@ -294,6 +294,9 @@ QString MultiVehicleManager::datalinkTestBlockReason() const
     if ((action < 1) || (action > 3)) {
         return tr("NAV_DLL_ACT would stop the motors. Set it to Hold or Return first.");
     }
+    if (!_activeVehicle->armed()) {
+        return tr("Arm the vehicle first. PX4 only enters failsafe while armed, and refuses to arm while the datalink is off.");
+    }
 
     return QString();
 }
@@ -307,21 +310,29 @@ int MultiVehicleManager::datalinkTestDetectSecs() const
            + _activeVehicle->parameterManager()->getParameter(ParameterManager::defaultComponentId, QStringLiteral("COM_DL_LOSS_T"))->rawValue().toInt();
 }
 
+int MultiVehicleManager::datalinkTestHoldSecs() const
+{
+    const QString failsafeDelay = QStringLiteral("COM_FAIL_ACT_T");
+    if (!datalinkTestBlockReason().isEmpty()
+        || !_activeVehicle->parameterManager()->parameterExists(ParameterManager::defaultComponentId, failsafeDelay)) {
+        return 0;
+    }
+    return qRound(_activeVehicle->parameterManager()->getParameter(ParameterManager::defaultComponentId, failsafeDelay)->rawValue().toDouble());
+}
+
 QString MultiVehicleManager::datalinkTestWarning() const
 {
-    if (!_activeVehicle) {
+    if (!datalinkTestBlockReason().isEmpty()) {
         return QString();
-    }
-    if (!_activeVehicle->armed()) {
-        return tr("Vehicle is disarmed: PX4 does not enter failsafe.");
     }
 
     ParameterManager *const parameterManager = _activeVehicle->parameterManager();
     const QString autoDisarm = QStringLiteral("COM_DISARM_PRFLT");
     if (!_activeVehicle->flying() && parameterManager->parameterExists(ParameterManager::defaultComponentId, autoDisarm)) {
         const double secs = parameterManager->getParameter(ParameterManager::defaultComponentId, autoDisarm)->rawValue().toDouble();
-        if ((secs > 0) && (secs <= datalinkTestDetectSecs())) {
-            return tr("On the ground PX4 disarms %1 s after arming (COM_DISARM_PRFLT), before the failsafe can occur.").arg(secs);
+        const int actionSecs = datalinkTestDetectSecs() + datalinkTestHoldSecs();
+        if ((secs > 0) && (secs <= actionSecs)) {
+            return tr("On the ground PX4 disarms %1 s after arming (COM_DISARM_PRFLT), but the failsafe action needs %2 s. Increase COM_DISARM_PRFLT first.").arg(secs).arg(actionSecs);
         }
     }
     return QString();
@@ -368,7 +379,7 @@ void MultiVehicleManager::startDatalinkTest()
                 return;
             }
             _datalinkTestSawNormal = false;
-            _datalinkTestStatus = tr("Vehicle DISARMED after %1 s, before any failsafe. Datalink is still OFF.").arg(elapsedSecs);
+            _datalinkTestStatus = tr("Vehicle DISARMED after %1 s, before any failsafe. PX4 refuses to arm until you turn the datalink ON.").arg(elapsedSecs);
         } else if (heartbeat.system_status == MAV_STATE_CRITICAL) {
             if (!_datalinkTestSawNormal) {
                 return;

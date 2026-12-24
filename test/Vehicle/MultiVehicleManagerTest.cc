@@ -53,4 +53,55 @@ void MultiVehicleManagerTest::_testDuplicateAllLinksRemoved()
     settleEventLoopForCleanup();
 }
 
+void MultiVehicleManagerTest::_testDatalinkStaysOffUntilTurnedOn()
+{
+    MultiVehicleManager *const manager = MultiVehicleManager::instance();
+    QVERIFY(waitForParametersReady());
+
+    // While disarmed there is no failsafe, and PX4 would refuse to arm without a datalink
+    QVERIFY(manager->datalinkTestBlockReason().contains(QStringLiteral("Arm the vehicle first")));
+    manager->startDatalinkTest();
+    QVERIFY(!manager->datalinkTestActive());
+
+    mockLink()->setArmed(true);
+    QTRY_VERIFY_WITH_TIMEOUT(vehicle()->armed(), TestTimeout::mediumMs());
+    QVERIFY2(manager->datalinkTestBlockReason().isEmpty(), qPrintable(manager->datalinkTestBlockReason()));
+    // Armed on the ground, PX4 disarms before COM_DL_LOSS_T has passed
+    QVERIFY(manager->datalinkTestWarning().contains(QStringLiteral("COM_DISARM_PRFLT")));
+
+    manager->startDatalinkTest();
+    QVERIFY(manager->datalinkTestActive());
+    QTRY_VERIFY_WITH_TIMEOUT(manager->datalinkTestStatus().contains(QStringLiteral("OFF for 1 s")), TestTimeout::mediumMs());
+    mockLink()->clearReceivedMavlinkMessageCounts();
+    QTRY_VERIFY_WITH_TIMEOUT(manager->datalinkTestStatus().contains(QStringLiteral("OFF for 4 s")), TestTimeout::longMs());
+    QCOMPARE(mockLink()->receivedMavlinkMessageCount(MAVLINK_MSG_ID_HEARTBEAT), 0);
+    QVERIFY(manager->datalinkTestActive());
+
+    manager->stopDatalinkTest();
+    QVERIFY(!manager->datalinkTestActive());
+    QTRY_VERIFY_WITH_TIMEOUT(mockLink()->receivedMavlinkMessageCount(MAVLINK_MSG_ID_HEARTBEAT) > 0, TestTimeout::mediumMs());
+}
+
+void MultiVehicleManagerTest::_testDatalinkFailsafeReported()
+{
+    MultiVehicleManager *const manager = MultiVehicleManager::instance();
+    QVERIFY(waitForParametersReady());
+    mockLink()->setArmed(true);
+    QTRY_VERIFY_WITH_TIMEOUT(vehicle()->armed(), TestTimeout::mediumMs());
+
+    manager->startDatalinkTest();
+    QTRY_VERIFY_WITH_TIMEOUT(manager->datalinkTestStatus().contains(QStringLiteral("OFF for")), TestTimeout::mediumMs());
+
+    mavlink_message_t msg{};
+    (void) mavlink_msg_heartbeat_pack_chan(vehicle()->id(), vehicle()->defaultComponentId(),
+                                           mockLink()->outgoingMavlinkChannel(), &msg, MAV_TYPE_QUADROTOR,
+                                           MAV_AUTOPILOT_PX4,
+                                           MAV_MODE_FLAG_SAFETY_ARMED | MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, 0,
+                                           MAV_STATE_CRITICAL);
+    mockLink()->respondWithMavlinkMessage(msg);
+    QTRY_VERIFY_WITH_TIMEOUT(manager->datalinkTestStatus().contains(QStringLiteral("FAILSAFE reported")), TestTimeout::mediumMs());
+    QVERIFY(manager->datalinkTestActive());
+    manager->stopDatalinkTest();
+}
+
 UT_REGISTER_TEST(MultiVehicleManagerTest, TestLabel::Integration, TestLabel::Vehicle)

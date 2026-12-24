@@ -40,10 +40,12 @@ public:
 
     /// @return Why the datalink loss test can't be started, empty if it can
     Q_INVOKABLE QString datalinkTestBlockReason() const;
-    /// @return Seconds until the vehicle is expected to report the datalink loss
+    /// @return Seconds until the vehicle is expected to enter failsafe. PX4 first holds for COM_FAIL_ACT_T.
     Q_INVOKABLE int datalinkTestDetectSecs() const;
     /// @return Why no failsafe is to be expected in the current vehicle state, empty if one is
     Q_INVOKABLE QString datalinkTestWarning() const;
+    /// @return Seconds the vehicle holds before it executes the failsafe action
+    Q_INVOKABLE int datalinkTestHoldSecs() const;
     /// @return Failsafe action configured on the vehicle
     Q_INVOKABLE QString datalinkTestAction() const;
     /// Pauses GCS heartbeats until stopDatalinkTest() so the vehicle sees a datalink loss. Telemetry and manual control are not affected.

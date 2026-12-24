@@ -5,6 +5,8 @@
 
 target_sources(${CMAKE_PROJECT_NAME}
     PRIVATE
+        FailsafeTestSetup.cc
+        FailsafeTestSetup.h
         MAVLinkConsoleController.cc
         MAVLinkConsoleController.h
 )

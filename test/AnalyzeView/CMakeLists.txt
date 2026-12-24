@@ -7,10 +7,14 @@ add_subdirectory(GeoTag)
 
 target_sources(${CMAKE_PROJECT_NAME}
     PRIVATE
+        FailsafeTestSetupTest.cc
+        FailsafeTestSetupTest.h
         MAVLinkChartControllerTest.cc
         MAVLinkChartControllerTest.h
         MAVLinkConsoleControllerTest.cc
         MAVLinkConsoleControllerTest.h
+        MAVLinkConsoleGpsSwitchTest.cc
+        MAVLinkConsoleGpsSwitchTest.h
         MAVLinkInspectorControllerTest.cc
         MAVLinkInspectorControllerTest.h
         OnboardLogDownloadTest.cc
@@ -31,8 +35,10 @@ target_sources(${CMAKE_PROJECT_NAME}
 
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
+add_qgc_test(FailsafeTestSetupTest LABELS Integration AnalyzeView Vehicle)
 add_qgc_test(MAVLinkChartControllerTest LABELS Unit AnalyzeView)
 add_qgc_test(MAVLinkConsoleControllerTest LABELS Unit AnalyzeView)
+add_qgc_test(MAVLinkConsoleGpsSwitchTest LABELS Integration AnalyzeView Vehicle)
 add_qgc_test(MAVLinkInspectorControllerTest LABELS Unit AnalyzeView)
 add_qgc_test(OnboardLogDownloadTest LABELS Integration AnalyzeView Vehicle)
 add_qgc_test(OnboardLogFtpDownloadTest LABELS Integration AnalyzeView Vehicle)

@@ -13,4 +13,6 @@ class MultiVehicleManagerTest : public VehicleTest
 
 private slots:
     void _testDuplicateAllLinksRemoved();
+    void _testDatalinkStaysOffUntilTurnedOn();
+    void _testDatalinkFailsafeReported();
 };
