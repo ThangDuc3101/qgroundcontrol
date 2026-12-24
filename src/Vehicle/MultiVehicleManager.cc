@@ -20,7 +20,6 @@
 #endif
 #include "QGCLoggingCategory.h"
 
-#include <QtCore/QtMath>
 #include <QtCore/QApplicationStatic>
 #include <QtCore/QTimer>
 
@@ -299,18 +298,33 @@ QString MultiVehicleManager::datalinkTestBlockReason() const
     return QString();
 }
 
-int MultiVehicleManager::datalinkTestDurationSecs() const
+int MultiVehicleManager::datalinkTestDetectSecs() const
 {
     if (!datalinkTestBlockReason().isEmpty()) {
         return 0;
     }
+    return kPX4HeartbeatTimeoutSecs
+           + _activeVehicle->parameterManager()->getParameter(ParameterManager::defaultComponentId, QStringLiteral("COM_DL_LOSS_T"))->rawValue().toInt();
+}
+
+QString MultiVehicleManager::datalinkTestWarning() const
+{
+    if (!_activeVehicle) {
+        return QString();
+    }
+    if (!_activeVehicle->armed()) {
+        return tr("Vehicle is disarmed: PX4 does not enter failsafe.");
+    }
 
     ParameterManager *const parameterManager = _activeVehicle->parameterManager();
-    double secs = parameterManager->getParameter(ParameterManager::defaultComponentId, QStringLiteral("COM_DL_LOSS_T"))->rawValue().toDouble();
-    if (parameterManager->parameterExists(ParameterManager::defaultComponentId, QStringLiteral("COM_FAIL_ACT_T"))) {
-        secs += parameterManager->getParameter(ParameterManager::defaultComponentId, QStringLiteral("COM_FAIL_ACT_T"))->rawValue().toDouble();
+    const QString autoDisarm = QStringLiteral("COM_DISARM_PRFLT");
+    if (!_activeVehicle->flying() && parameterManager->parameterExists(ParameterManager::defaultComponentId, autoDisarm)) {
+        const double secs = parameterManager->getParameter(ParameterManager::defaultComponentId, autoDisarm)->rawValue().toDouble();
+        if ((secs > 0) && (secs <= datalinkTestDetectSecs())) {
+            return tr("On the ground PX4 disarms %1 s after arming (COM_DISARM_PRFLT), before the failsafe can occur.").arg(secs);
+        }
     }
-    return qCeil(secs) + kDatalinkTestMarginSecs;
+    return QString();
 }
 
 QString MultiVehicleManager::datalinkTestAction() const
@@ -321,25 +335,20 @@ QString MultiVehicleManager::datalinkTestAction() const
     return _activeVehicle->parameterManager()->getParameter(ParameterManager::defaultComponentId, QStringLiteral("NAV_DLL_ACT"))->enumStringValue();
 }
 
-int MultiVehicleManager::datalinkTestSecsRemaining() const
-{
-    return _datalinkTestActive ? qCeil(_datalinkTestDeadline.remainingTime() / 1000.0) : 0;
-}
-
 void MultiVehicleManager::startDatalinkTest()
 {
-    const int secs = datalinkTestDurationSecs();
+    const int secs = datalinkTestDetectSecs();
     if (_datalinkTestActive || (secs <= 0)) {
         return;
     }
 
-    qCDebug(MultiVehicleManagerLog) << "Pausing GCS heartbeats for" << secs << "seconds";
-    _datalinkTestDeadline.setRemainingTime(secs * 1000);
+    qCDebug(MultiVehicleManagerLog) << "Pausing GCS heartbeats, failsafe expected after" << secs << "seconds";
+    _datalinkTestDetectSecs = secs;
     _datalinkTestActive = true;
     _datalinkTestSawNormal = false;
     _datalinkTestFailsafeSeen = false;
     _datalinkTestElapsed.start();
-    _datalinkTestStatus = tr("Heartbeats paused. Waiting for the vehicle to report failsafe.");
+    _datalinkTestStatus = tr("Datalink is OFF. Failsafe expected after about %1 s.").arg(secs);
 
     // Telemetry keeps arriving during the test, so the vehicle itself confirms the loss: PX4 reports
     // MAV_STATE_CRITICAL while armed in failsafe.
@@ -350,16 +359,29 @@ void MultiVehicleManager::startDatalinkTest()
         }
         mavlink_heartbeat_t heartbeat;
         mavlink_msg_heartbeat_decode(&message, &heartbeat);
-        if ((heartbeat.base_mode & MAV_MODE_FLAG_SAFETY_ARMED) == 0) {
+        if (_datalinkTestFailsafeSeen) {
             return;
         }
-        if (heartbeat.system_status != MAV_STATE_CRITICAL) {
-            _datalinkTestSawNormal = true;
-        } else if (_datalinkTestSawNormal && !_datalinkTestFailsafeSeen) {
+        const qint64 elapsedSecs = _datalinkTestElapsed.elapsed() / 1000;
+        if ((heartbeat.base_mode & MAV_MODE_FLAG_SAFETY_ARMED) == 0) {
+            if (!_datalinkTestSawNormal) {
+                return;
+            }
+            _datalinkTestSawNormal = false;
+            _datalinkTestStatus = tr("Vehicle DISARMED after %1 s, before any failsafe. Datalink is still OFF.").arg(elapsedSecs);
+        } else if (heartbeat.system_status == MAV_STATE_CRITICAL) {
+            if (!_datalinkTestSawNormal) {
+                return;
+            }
             _datalinkTestFailsafeSeen = true;
-            _datalinkTestStatus = tr("FAILSAFE reported after %1 s.").arg(_datalinkTestElapsed.elapsed() / 1000);
-            emit datalinkTestChanged();
+            _datalinkTestStatus = tr("Datalink is OFF. FAILSAFE reported after %1 s.").arg(elapsedSecs);
+        } else {
+            _datalinkTestSawNormal = true;
+            _datalinkTestStatus = (elapsedSecs > _datalinkTestDetectSecs + kDatalinkTestMarginSecs)
+                ? tr("Datalink is OFF for %1 s but NO failsafe. Another ground station is probably still connected.").arg(elapsedSecs)
+                : tr("Datalink is OFF for %1 s. Failsafe expected after about %2 s.").arg(elapsedSecs).arg(_datalinkTestDetectSecs);
         }
+        emit datalinkTestChanged();
     });
     emit datalinkTestChanged();
 }
@@ -374,11 +396,9 @@ void MultiVehicleManager::stopDatalinkTest()
     _datalinkTestActive = false;
     (void) disconnect(_datalinkTestConnection);
     if (_datalinkTestFailsafeSeen) {
-        _datalinkTestStatus += QLatin1Char(' ') + tr("Heartbeats resumed. Check the flight mode.");
-    } else if (_datalinkTestSawNormal) {
-        _datalinkTestStatus = tr("Heartbeats resumed. NO failsafe was reported. Check for another ground station.");
+        _datalinkTestStatus = tr("Datalink is ON. Failsafe was reported, check the flight mode.");
     } else {
-        _datalinkTestStatus = tr("Heartbeats resumed. Failsafe can only be confirmed while armed.");
+        _datalinkTestStatus = tr("Datalink is ON. No failsafe was reported.");
     }
     emit datalinkTestChanged();
     _sendGCSHeartbeat();
@@ -387,11 +407,6 @@ void MultiVehicleManager::stopDatalinkTest()
 void MultiVehicleManager::_sendGCSHeartbeat()
 {
     if (_datalinkTestActive) {
-        if (_datalinkTestDeadline.hasExpired()) {
-            stopDatalinkTest();
-        } else {
-            emit datalinkTestChanged();
-        }
         return;
     }
 

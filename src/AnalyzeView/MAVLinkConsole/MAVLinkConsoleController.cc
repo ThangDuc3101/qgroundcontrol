@@ -1,7 +1,10 @@
 #include "MAVLinkConsoleController.h"
 #include "MAVLinkProtocol.h"
 #include "MultiVehicleManager.h"
+#include "ParameterManager.h"
 #include "PX4FirmwarePlugin.h"
+#include "px4_custom_mode.h"
+#include "Fact.h"
 #include "QGCLoggingCategory.h"
 #include "QGCPalette.h"
 #include "QmlObjectListModel.h"
@@ -27,16 +30,20 @@ MAVLinkConsoleController::MAVLinkConsoleController(QObject *parent)
 
     _gpsBenchTimeout.setSingleShot(true);
     connect(&_gpsBenchTimeout, &QTimer::timeout, this, [this]() {
-        _finishGpsBench(tr("No confirmed response. If flying, land in Altitude or Stabilized mode. Verify GPS status."));
+        _setGpsBenchPhase(GpsBenchPhase::Idle, tr("No response from the GPS driver check. GPS was not turned off."));
     });
-    connect(&_gpsBenchVerify, &QTimer::timeout, this, &MAVLinkConsoleController::_verifyGpsBenchRecovery);
+    connect(&_gpsBenchRetry, &QTimer::timeout, this, &MAVLinkConsoleController::_sendGpsBenchCommand);
     connect(&_gpsBenchRefresh, &QTimer::timeout, this, &MAVLinkConsoleController::gpsBenchChanged);
     _gpsBenchRefresh.start(1000);
 }
 
 MAVLinkConsoleController::~MAVLinkConsoleController()
 {
-    if (_vehicle && _gpsBenchShellHold.hasExpired()) {
+    if (_vehicle && (gpsOff() || _gpsBenchPhase == GpsBenchPhase::TurningOn)) {
+        // Last chance to restore GPS. Leave the shell open so the command can complete.
+        _setGpsBenchPhase(GpsBenchPhase::TurningOn, QString());
+        _sendGpsBenchCommand();
+    } else if (_vehicle) {
         QByteArray msg;
         _sendSerialData(msg, true);
     }
@@ -82,115 +89,98 @@ bool MAVLinkConsoleController::gpsBenchAvailable() const
     return link && link->isConnected() && !link->isLogReplay() && !link->linkConfiguration()->isHighLatency();
 }
 
-bool MAVLinkConsoleController::gpsBenchPrepared() const
+QString MAVLinkConsoleController::gpsOffWarning() const
 {
-    return _gpsBenchPhase == GpsBenchPhase::Prepared && gpsBenchAvailable()
-           && _gpsBenchPreparedAt.isValid() && _gpsBenchPreparedAt.elapsed() < 30000;
+    if (!_vehicle) {
+        return QString();
+    }
+    if (!_vehicle->armed()) {
+        return tr("Vehicle is disarmed: PX4 does not enter failsafe.");
+    }
+
+    px4_custom_mode mode{};
+    mode.data = _customMode;
+    switch (mode.main_mode) {
+    case PX4_CUSTOM_MAIN_MODE_MANUAL:
+    case PX4_CUSTOM_MAIN_MODE_ALTCTL:
+    case PX4_CUSTOM_MAIN_MODE_ACRO:
+    case PX4_CUSTOM_MAIN_MODE_STABILIZED:
+        return tr("%1 mode does not need GPS: NO failsafe will occur. Use Position, Hold or Mission mode.").arg(_vehicle->flightMode());
+    default:
+        break;
+    }
+
+    ParameterManager *const parameterManager = _vehicle->parameterManager();
+    const QString autoDisarm = QStringLiteral("COM_DISARM_PRFLT");
+    if (!_vehicle->flying() && parameterManager->parameterExists(ParameterManager::defaultComponentId, autoDisarm)) {
+        const double secs = parameterManager->getParameter(ParameterManager::defaultComponentId, autoDisarm)->rawValue().toDouble();
+        if (secs > 0) {
+            return tr("On the ground PX4 disarms %1 s after arming (COM_DISARM_PRFLT), possibly before the failsafe.").arg(secs);
+        }
+    }
+    return QString();
 }
 
-bool MAVLinkConsoleController::gpsBenchBusy() const
+void MAVLinkConsoleController::turnGpsOff()
 {
-    return _gpsBenchPhase == GpsBenchPhase::Checking || _gpsBenchPhase == GpsBenchPhase::Running;
-}
-
-void MAVLinkConsoleController::checkGpsBenchStatus()
-{
-    if (!gpsBenchAvailable() || gpsBenchBusy()) {
+    if (!gpsBenchAvailable() || _gpsBenchPhase != GpsBenchPhase::Idle) {
         return;
     }
 
-    _resetGpsBench();
-    _gpsBenchPhase = GpsBenchPhase::Checking;
-    _gpsBenchStatus = tr("Checking GPS driver and shell...");
-    _gpsBenchMarker = QStringLiteral("QGC_CHECK_%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(8));
-    _gpsBenchTimeout.start(12000);
-    emit gpsBenchChanged();
-    sendCommand(QStringLiteral("gps status\nsleep 1; echo %1").arg(_gpsBenchMarker));
-}
-
-void MAVLinkConsoleController::runGpsBenchTest()
-{
-    if (!gpsBenchPrepared()) {
-        return;
-    }
-
-    // Stop and restart must share one MAVLink packet: on a lossy radio link, a separately sent
-    // restart could be lost and leave the GPS stopped. The leading newline flushes any partial line.
-    const QString command = QStringLiteral("\ngps stop; sleep 10; gps start -d %1 -b %2 -p ubx")
-                            .arg(_gpsBenchPort).arg(_gpsBenchBaud);
-    if (command.size() + 1 > MAVLINK_MSG_SERIAL_CONTROL_FIELD_DATA_LEN) {
-        _finishGpsBench(tr("GPS recovery command is too long to send safely."));
-        return;
-    }
-
-    // The outage can only be observed in telemetry if GPS data was arriving beforehand
-    if (_gpsBenchLastFix.isValid() && _gpsBenchLastFix.elapsed() > 3000) {
-        _gpsBenchLastFix.invalidate();
-    }
-    _gpsBenchOutageSeen = false;
-    _gpsBenchPhase = GpsBenchPhase::Running;
-    _gpsBenchOutput.clear();
-    _gpsBenchMarker = QStringLiteral("QGC_DONE_%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(8));
-    _gpsBenchStatus = tr("10-second GPS outage requested. Wait for recovery confirmation.");
-    _gpsBenchTimeout.start(kGpsBenchRunTimeoutMs);
-    _gpsBenchShellHold.setRemainingTime(kGpsBenchRunTimeoutMs);
-    emit gpsBenchChanged();
-
-    // Execute the bounded cycle in the onboard shell so recovery does not
-    // depend on another GCS click or a local timer.
-    sendCommand(command);
-    _gpsBenchVerify.start(kGpsBenchVerifyDelayMs);
-}
-
-void MAVLinkConsoleController::_verifyGpsBenchRecovery()
-{
-    if (_gpsBenchPhase != GpsBenchPhase::Running) {
-        _gpsBenchVerify.stop();
-        return;
-    }
-
-    // Safe to repeat until a complete response gets through the link: "gps start" is rejected by PX4
-    // if the driver is already running, and restarts it if the onboard restart failed.
-    _gpsBenchOutput.clear();
-    _gpsBenchVerify.start(kGpsBenchVerifyRetryMs);
-    sendCommand(QStringLiteral("\ngps start -d %1 -b %2 -p ubx").arg(_gpsBenchPort).arg(_gpsBenchBaud));
+    // The port and baud rate are needed to turn GPS on again, so read them before stopping the driver
+    _setGpsBenchPhase(GpsBenchPhase::Checking, tr("Checking GPS driver..."));
+    _gpsBenchVehicleId = _vehicle->id();
+    _gpsBenchTimeout.start(kGpsBenchCheckTimeoutMs);
     sendCommand(QStringLiteral("\ngps status; echo %1").arg(_gpsBenchMarker));
 }
 
-void MAVLinkConsoleController::_resetGpsBench()
+void MAVLinkConsoleController::turnGpsOn()
 {
-    _gpsBenchTimeout.stop();
-    _gpsBenchVerify.stop();
-    _gpsBenchPhase = GpsBenchPhase::Idle;
-    _gpsBenchOutput.clear();
-    _gpsBenchMarker.clear();
-    _gpsBenchPort.clear();
-    _gpsBenchBaud = 0;
-    _gpsBenchPreparedAt.invalidate();
-    _gpsBenchStatus.clear();
+    if (!gpsOff()) {
+        return;
+    }
+
+    _setGpsBenchPhase(GpsBenchPhase::TurningOn, tr("Turning GPS on. Waiting for confirmation..."));
+    _gpsBenchRetry.start(kGpsBenchRetryMs);
+    _sendGpsBenchCommand();
 }
 
-void MAVLinkConsoleController::_finishGpsBench(const QString &status, GpsBenchPhase phase)
+void MAVLinkConsoleController::_sendGpsBenchCommand()
+{
+    // Commands may be lost on a radio link. Both are safe to repeat: PX4 rejects "gps start" if the
+    // driver is running and "gps stop" if it is not. The leading newline flushes any partial line.
+    if (!_vehicle) {
+        return;
+    }
+    if (_gpsBenchPhase == GpsBenchPhase::TurningOff) {
+        sendCommand(QStringLiteral("\ngps stop; gps status; echo %1").arg(_gpsBenchMarker));
+    } else if (_gpsBenchPhase == GpsBenchPhase::TurningOn) {
+        sendCommand(QStringLiteral("\ngps start -d %1 -b %2 -p ubx").arg(_gpsBenchPort).arg(_gpsBenchBaud));
+        sendCommand(QStringLiteral("\ngps status; echo %1").arg(_gpsBenchMarker));
+    }
+}
+
+void MAVLinkConsoleController::_setGpsBenchPhase(GpsBenchPhase phase, const QString &status)
 {
     _gpsBenchTimeout.stop();
-    _gpsBenchVerify.stop();
+    _gpsBenchRetry.stop();
     _gpsBenchPhase = phase;
     _gpsBenchStatus = status;
     _gpsBenchOutput.clear();
-    _gpsBenchMarker.clear();
+    // A new marker per phase keeps late responses from being taken for the current one
+    _gpsBenchMarker = QStringLiteral("QGC_%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(8));
     emit gpsBenchChanged();
 }
 
 void MAVLinkConsoleController::_receiveGpsBenchData(const QByteArray &data)
 {
-    if (!gpsBenchBusy()) {
+    if (_gpsBenchPhase == GpsBenchPhase::Idle || _gpsBenchPhase == GpsBenchPhase::Off) {
         return;
     }
 
     _gpsBenchOutput += data;
     if (_gpsBenchOutput.size() > 32768) {
-        _finishGpsBench(tr("Unexpected shell response. Verify GPS status."));
-        return;
+        _gpsBenchOutput = _gpsBenchOutput.right(4096);
     }
 
     QString output = QString::fromUtf8(_gpsBenchOutput);
@@ -202,50 +192,76 @@ void MAVLinkConsoleController::_receiveGpsBenchData(const QByteArray &data)
     if (!marker.match(output).hasMatch()) {
         return;
     }
+    _gpsBenchOutput.clear();
 
     static const QRegularExpression statusPattern(QStringLiteral(
         "status:\\s*(OK|NOT OK)\\s*,\\s*port:\\s*(/dev/ttyS[0-9]+)\\s*,\\s*baudrate:\\s*([0-9]+)"));
     const auto status = statusPattern.match(output);
-    const bool singleUbx = output.contains(QStringLiteral("Main GPS"))
+    const bool healthyUbx = status.hasMatch() && status.captured(1) == QStringLiteral("OK")
+        && output.contains(QStringLiteral("Main GPS"))
         && output.contains(QStringLiteral("protocol: UBX"))
         && !output.contains(QStringLiteral("Secondary GPS"));
-    const bool shellError = output.contains(QStringLiteral("command not found"), Qt::CaseInsensitive)
-        || output.contains(QStringLiteral("syntax error"), Qt::CaseInsensitive);
 
-    if (_gpsBenchPhase == GpsBenchPhase::Checking) {
-        if (!gpsBenchAvailable() || !singleUbx || !status.hasMatch()
-            || status.captured(1) != QStringLiteral("OK") || shellError) {
-            _finishGpsBench(tr("A healthy single UBX serial GPS could not be verified."));
-            return;
-        }
-        bool validBaud = false;
-        const int baud = status.captured(3).toInt(&validBaud);
-        if (!validBaud || baud <= 0 || baud > 3000000) {
-            _finishGpsBench(tr("GPS recovery baud rate could not be verified."));
+    switch (_gpsBenchPhase) {
+    case GpsBenchPhase::Checking: {
+        const int baud = healthyUbx ? status.captured(3).toInt() : 0;
+        if (!gpsBenchAvailable() || baud <= 0 || baud > 3000000) {
+            _setGpsBenchPhase(GpsBenchPhase::Idle, tr("A healthy single UBX serial GPS could not be verified. GPS was not turned off."));
             return;
         }
         _gpsBenchPort = status.captured(2);
         _gpsBenchBaud = baud;
-        _gpsBenchPreparedAt.start();
-        _finishGpsBench(tr("GPS driver verified. Ready for the GPS outage test."), GpsBenchPhase::Prepared);
-    } else {
-        const bool recovered = singleUbx && status.hasMatch()
-            && status.captured(2) == _gpsBenchPort && !shellError;
-        if (!recovered && _gpsBenchTimeout.isActive()) {
-            // The response may have been damaged by packet loss: keep verifying until the timeout
-            _gpsBenchOutput.clear();
-            return;
+        _gpsOffSawNormal = false;
+        _gpsOffFailsafeSeen = false;
+        _gpsOffElapsed.start();
+        _setGpsBenchPhase(GpsBenchPhase::TurningOff, tr("Turning GPS off. Waiting for confirmation..."));
+        _gpsBenchRetry.start(kGpsBenchRetryMs);
+        _sendGpsBenchCommand();
+        break;
+    }
+    case GpsBenchPhase::TurningOff:
+        // Otherwise keep repeating the command: the response may have been damaged by packet loss
+        if (output.contains(QStringLiteral("not running")) && !output.contains(QStringLiteral("Main GPS"))) {
+            _setGpsBenchPhase(GpsBenchPhase::Off, _gpsOffFailsafeSeen ? _gpsBenchStatus : tr("GPS is OFF. Waiting for failsafe."));
         }
-        // "gps start" has completed, so the shell may be closed again
-        _gpsBenchShellHold = QDeadlineTimer();
-        if (!recovered) {
-            _finishGpsBench(tr("GPS recovery not confirmed. If flying, land in Altitude or Stabilized mode."));
-        } else if (!_gpsBenchOutageSeen) {
-            _finishGpsBench(tr("GPS driver responds, but no GPS outage was observed. The test may not have run."));
-        } else {
-            _finishGpsBench(tr("GPS outage observed and driver responds again. Check GPS fix below."));
+        break;
+    case GpsBenchPhase::TurningOn:
+        if (healthyUbx && status.captured(2) == _gpsBenchPort) {
+            _setGpsBenchPhase(GpsBenchPhase::Idle, tr("GPS is ON. Wait for a 3D fix before using Position mode."));
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+void MAVLinkConsoleController::_receiveGpsBenchHeartbeat(const mavlink_message_t &message)
+{
+    mavlink_heartbeat_t heartbeat;
+    mavlink_msg_heartbeat_decode(&message, &heartbeat);
+    _gpsBenchHeartbeat.start();
+    _customMode = heartbeat.custom_mode;
+
+    if (gpsOff() && !_gpsOffFailsafeSeen) {
+        const qint64 secs = _gpsOffElapsed.elapsed() / 1000;
+        if ((heartbeat.base_mode & MAV_MODE_FLAG_SAFETY_ARMED) == 0) {
+            if (_gpsOffSawNormal) {
+                _gpsOffSawNormal = false;
+                _gpsBenchStatus = tr("Vehicle DISARMED after %1 s, before any failsafe. GPS is still OFF.").arg(secs);
+            }
+        } else if (heartbeat.system_status != MAV_STATE_CRITICAL) {
+            _gpsOffSawNormal = true;
+            if (_gpsBenchPhase == GpsBenchPhase::Off) {
+                const QString warning = gpsOffWarning();
+                _gpsBenchStatus = tr("GPS is OFF for %1 s, no failsafe yet.").arg(secs)
+                                  + (warning.isEmpty() ? QString() : QLatin1Char(' ') + warning);
+            }
+        } else if (_gpsOffSawNormal) {
+            _gpsOffFailsafeSeen = true;
+            _gpsBenchStatus = tr("GPS is OFF. FAILSAFE reported after %1 s.").arg(secs);
         }
     }
+    emit gpsBenchChanged();
 }
 
 QString MAVLinkConsoleController::handleClipboard(const QString &command_pre)
@@ -269,15 +285,22 @@ void MAVLinkConsoleController::_setActiveVehicle(Vehicle *vehicle)
     }
     _connections.clear();
 
-    const bool interrupted = _gpsBenchPhase == GpsBenchPhase::Running;
     _vehicle = vehicle;
-    _resetGpsBench();
-    if (interrupted) {
-        _gpsBenchStatus = tr("Vehicle changed or disconnected during the test. Verify GPS status before proceeding.");
-    }
     _gpsBenchHeartbeat.invalidate();
-    _gpsBenchLastFix.invalidate();
-    emit gpsBenchChanged();
+    const bool gpsNeedsRestore = gpsOff() || _gpsBenchPhase == GpsBenchPhase::TurningOn;
+    if (gpsNeedsRestore && (!_vehicle || _vehicle->id() == _gpsBenchVehicleId)) {
+        // Keep the state so GPS can still be turned on after a reconnect
+        if (!_vehicle) {
+            _gpsBenchStatus = tr("Vehicle disconnected while GPS is off. Reconnect to turn GPS on.");
+        } else if (gpsOff()) {
+            _gpsBenchStatus = tr("Vehicle reconnected. GPS was turned OFF, turn it on again.");
+        } else {
+            _gpsBenchStatus = tr("Turning GPS on. Waiting for confirmation...");
+        }
+        emit gpsBenchChanged();
+    } else {
+        _setGpsBenchPhase(GpsBenchPhase::Idle, QString());
+    }
     if (_vehicle) {
         _incomingBuffer.clear();
         // Reset the model
@@ -291,24 +314,8 @@ void MAVLinkConsoleController::_setActiveVehicle(Vehicle *vehicle)
                 return;
             }
             if (message.msgid == MAVLINK_MSG_ID_HEARTBEAT) {
-                _gpsBenchHeartbeat.start();
-                // Evaluated on heartbeats so that a dropped radio link is not mistaken for a GPS outage
-                if (_gpsBenchPhase == GpsBenchPhase::Running && _gpsBenchLastFix.isValid()
-                    && _gpsBenchLastFix.elapsed() >= kGpsBenchMinOutageMs) {
-                    _gpsBenchOutageSeen = true;
-                }
-            } else if (message.msgid == MAVLINK_MSG_ID_GPS_RAW_INT) {
-                mavlink_gps_raw_int_t gps;
-                mavlink_msg_gps_raw_int_decode(&message, &gps);
-                if (gps.fix_type != GPS_FIX_TYPE_NO_GPS
-                    && !(_gpsBenchPhase == GpsBenchPhase::Running && !_gpsBenchLastFix.isValid())) {
-                    _gpsBenchLastFix.start();
-                }
-                return;
-            } else {
-                return;
+                _receiveGpsBenchHeartbeat(message);
             }
-            emit gpsBenchChanged();
         });
     }
 }

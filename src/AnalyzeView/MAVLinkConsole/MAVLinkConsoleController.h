@@ -1,6 +1,5 @@
 #pragma once
 
-#include <QtCore/QDeadlineTimer>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QMetaObject>
 #include <QtCore/QObject>
@@ -8,6 +7,8 @@
 #include <QtCore/QStringListModel>
 #include <QtCore/QTimer>
 #include <QtQmlIntegration/QtQmlIntegration>
+
+#include "QGCMAVLink.h"
 
 class QGCPalette;
 class Vehicle;
@@ -19,8 +20,8 @@ class MAVLinkConsoleController : public QStringListModel
     Q_MOC_INCLUDE("Vehicle.h")
     Q_PROPERTY(QString text READ _getText CONSTANT)
     Q_PROPERTY(bool gpsBenchAvailable READ gpsBenchAvailable NOTIFY gpsBenchChanged)
-    Q_PROPERTY(bool gpsBenchPrepared READ gpsBenchPrepared NOTIFY gpsBenchChanged)
     Q_PROPERTY(bool gpsBenchBusy READ gpsBenchBusy NOTIFY gpsBenchChanged)
+    Q_PROPERTY(bool gpsOff READ gpsOff NOTIFY gpsBenchChanged)
     Q_PROPERTY(QString gpsBenchStatus READ gpsBenchStatus NOTIFY gpsBenchChanged)
 
     class CommandHistory
@@ -41,11 +42,17 @@ public:
     ~MAVLinkConsoleController();
 
     Q_INVOKABLE void sendCommand(const QString &command);
-    Q_INVOKABLE void checkGpsBenchStatus();
-    Q_INVOKABLE void runGpsBenchTest();
+    /// Verifies the GPS driver and then stops it. GPS stays off until turnGpsOn() is called.
+    Q_INVOKABLE void turnGpsOff();
+    /// Restarts the GPS driver, repeating the command until the vehicle confirms it
+    Q_INVOKABLE void turnGpsOn();
+    /// @return Why no failsafe is to be expected in the current vehicle state, empty if one is
+    Q_INVOKABLE QString gpsOffWarning() const;
     bool gpsBenchAvailable() const;
-    bool gpsBenchPrepared() const;
-    bool gpsBenchBusy() const;
+    /// @return true: waiting for the vehicle, the GPS can't be switched right now
+    bool gpsBenchBusy() const { return _gpsBenchPhase == GpsBenchPhase::Checking || _gpsBenchPhase == GpsBenchPhase::TurningOn; }
+    /// @return true: GPS was commanded off and can be turned on again
+    bool gpsOff() const { return _gpsBenchPhase == GpsBenchPhase::TurningOff || _gpsBenchPhase == GpsBenchPhase::Off; }
     QString gpsBenchStatus() const { return _gpsBenchStatus; }
     Q_INVOKABLE QString historyUp(const QString &current) { return _history.up(current); }
     Q_INVOKABLE QString historyDown(const QString &current) { return _history.down(current); }
@@ -63,11 +70,11 @@ private slots:
     void _receiveData(uint8_t device, uint8_t flags, uint16_t timeout, uint32_t baudrate, const QByteArray &data);
 
 private:
-    enum class GpsBenchPhase { Idle, Checking, Prepared, Running };
+    enum class GpsBenchPhase { Idle, Checking, TurningOff, Off, TurningOn };
     void _receiveGpsBenchData(const QByteArray &data);
-    void _finishGpsBench(const QString &status, GpsBenchPhase phase = GpsBenchPhase::Idle);
-    void _resetGpsBench();
-    void _verifyGpsBenchRecovery();
+    void _receiveGpsBenchHeartbeat(const mavlink_message_t &message);
+    void _setGpsBenchPhase(GpsBenchPhase phase, const QString &status);
+    void _sendGpsBenchCommand();
 
     bool _processANSItext(QByteArray &line);
     void _sendSerialData(const QByteArray &data, bool close = false);
@@ -86,24 +93,21 @@ private:
     GpsBenchPhase _gpsBenchPhase = GpsBenchPhase::Idle;
     QTimer _gpsBenchTimeout;
     QTimer _gpsBenchRefresh;
-    QTimer _gpsBenchVerify;
+    QTimer _gpsBenchRetry;
     QElapsedTimer _gpsBenchHeartbeat;
-    QElapsedTimer _gpsBenchPreparedAt;
-    QElapsedTimer _gpsBenchLastFix;     ///< Last GPS_RAW_INT reporting a working receiver
-    bool _gpsBenchOutageSeen = false;
+    QElapsedTimer _gpsOffElapsed;
+    bool _gpsOffSawNormal = false;      ///< Vehicle was armed without failsafe since GPS was turned off
+    bool _gpsOffFailsafeSeen = false;
+    uint32_t _customMode = 0;
     QByteArray _gpsBenchOutput;
     QString _gpsBenchMarker;
     QString _gpsBenchPort;
     int _gpsBenchBaud = 0;
+    int _gpsBenchVehicleId = 0;         ///< Vehicle whose GPS was turned off, kept while it is disconnected
     QString _gpsBenchStatus;
 
-    /// The onboard shell is shared by all controllers. Closing it kills the pending "gps start",
-    /// so no controller may close it until the bench cycle has finished or this deadline expires.
-    static inline QDeadlineTimer _gpsBenchShellHold;
-    static constexpr int kGpsBenchRunTimeoutMs = 30000;
-    static constexpr int kGpsBenchVerifyDelayMs = 14000;
-    static constexpr int kGpsBenchVerifyRetryMs = 4000;
-    static constexpr int kGpsBenchMinOutageMs = 5000;
+    static constexpr int kGpsBenchCheckTimeoutMs = 12000;
+    static constexpr int kGpsBenchRetryMs = 4000;
 
     static constexpr int kMaxNumLines = 500;    ///< history size (affects CPU load)
 };

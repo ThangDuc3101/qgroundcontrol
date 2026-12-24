@@ -28,14 +28,15 @@ ColumnLayout {
 
         readonly property real _padding: ScreenTools.defaultFontPixelHeight * 0.65
         readonly property var activeVehicle: QGroundControl.multiVehicleManager.activeVehicle
-        property bool pendingTest: false
-
-        onActiveVehicleChanged: pendingTest = false
 
         QGCPalette { id: gpsPalette }
         MAVLinkConsoleController { id: gpsBenchController }
 
         readonly property var vehicleManager: QGroundControl.multiVehicleManager
+
+        function warningText(warning) {
+            return warning.length ? "\n\n" + qsTr("NOTE: %1").arg(warning) : ""
+        }
 
         function startDatalinkTest() {
             const reason = vehicleManager.datalinkTestBlockReason()
@@ -45,8 +46,9 @@ ColumnLayout {
             }
             QGroundControl.showMessageDialog(gpsTestPanel,
                                              qsTr("Datalink Test"),
-                                             qsTr("Simulate a datalink loss for %1 seconds? The vehicle will perform: %2. Keep the RC transmitter in hand, close other ground stations, and be ready to switch flight modes.")
-                                                 .arg(vehicleManager.datalinkTestDurationSecs()).arg(vehicleManager.datalinkTestAction()),
+                                             qsTr("Turn the datalink OFF until you turn it on again? The vehicle should enter failsafe after about %1 seconds and then perform: %2. Keep the RC transmitter in hand, close other ground stations, and be ready to switch flight modes.")
+                                                 .arg(vehicleManager.datalinkTestDetectSecs()).arg(vehicleManager.datalinkTestAction())
+                                                 + warningText(vehicleManager.datalinkTestWarning()),
                                              Dialog.Cancel | Dialog.Ok,
                                              function() { gpsTestPanel.vehicleManager.startDatalinkTest() })
         }
@@ -54,28 +56,12 @@ ColumnLayout {
         function startGpsTest() {
             QGroundControl.showMessageDialog(gpsTestPanel,
                                              qsTr("GPS Test"),
-                                             activeVehicle && activeVehicle.armed
-                                                 ? qsTr("VEHICLE IS ARMED. Stop GPS for 10 seconds? Position, Hold and Return will not be available and the vehicle may drift or descend. GPS cannot be restored early and might not recover. Keep the RC transmitter in hand and be ready to fly in Altitude or Stabilized mode.")
-                                                 : qsTr("Run a 10-second GPS bench test? Keep propellers removed until GPS recovery is confirmed."),
+                                             (activeVehicle && activeVehicle.armed
+                                                 ? qsTr("VEHICLE IS ARMED. Turn GPS OFF until you turn it on again? Position, Hold and Return will not be available and the vehicle may drift or descend. If the radio link is lost, GPS STAYS OFF. Keep the RC transmitter in hand and be ready to fly in Altitude or Stabilized mode.")
+                                                 : qsTr("Turn GPS OFF until you turn it on again? Keep propellers removed until GPS recovery is confirmed."))
+                                                 + warningText(gpsBenchController.gpsOffWarning()),
                                              Dialog.Cancel | Dialog.Ok,
-                                             function() {
-                                                 if (gpsBenchController.gpsBenchAvailable) {
-                                                     gpsTestPanel.pendingTest = true
-                                                     gpsBenchController.checkGpsBenchStatus()
-                                                 }
-                                             })
-        }
-
-        Connections {
-            target: gpsBenchController
-            function onGpsBenchChanged() {
-                if (gpsTestPanel.pendingTest && !gpsBenchController.gpsBenchBusy) {
-                    gpsTestPanel.pendingTest = false
-                    if (gpsBenchController.gpsBenchPrepared) {
-                        gpsBenchController.runGpsBenchTest()
-                    }
-                }
-            }
+                                             function() { gpsBenchController.turnGpsOff() })
         }
 
         ColumnLayout {
@@ -96,7 +82,8 @@ ColumnLayout {
                     implicitWidth: ScreenTools.defaultFontPixelHeight * 0.55
                     implicitHeight: implicitWidth
                     radius: implicitWidth / 2
-                    color: gpsBenchController.gpsBenchBusy ? gpsPalette.colorYellow
+                    color: gpsBenchController.gpsOff ? gpsPalette.colorRed
+                           : gpsBenchController.gpsBenchBusy ? gpsPalette.colorYellow
                            : (gpsBenchController.gpsBenchAvailable ? gpsPalette.colorGreen : gpsPalette.text)
                 }
             }
@@ -114,21 +101,22 @@ ColumnLayout {
                 id: gpsTestButton
                 objectName: "gpsTestButton"
                 Layout.fillWidth: true
-                text: gpsBenchController.gpsBenchBusy ? qsTr("GPS test running…") : qsTr("GPS OFF · 10 s")
-                enabled: gpsBenchController.gpsBenchAvailable && !gpsBenchController.gpsBenchBusy && !gpsTestPanel.pendingTest
-                         && !gpsTestPanel.vehicleManager.datalinkTestActive
-                primary: enabled
-                onClicked: gpsTestPanel.startGpsTest()
+                text: gpsBenchController.gpsOff ? qsTr("TURN GPS ON")
+                      : (gpsBenchController.gpsBenchBusy ? qsTr("Please wait…") : qsTr("TURN GPS OFF"))
+                enabled: gpsBenchController.gpsOff
+                         || (gpsBenchController.gpsBenchAvailable && !gpsBenchController.gpsBenchBusy)
+                primary: gpsBenchController.gpsOff
+                onClicked: gpsBenchController.gpsOff ? gpsBenchController.turnGpsOn() : gpsTestPanel.startGpsTest()
             }
 
             QGCButton {
                 objectName: "datalinkTestButton"
                 Layout.fillWidth: true
                 text: gpsTestPanel.vehicleManager.datalinkTestActive
-                      ? qsTr("RESTORE DATALINK · %1 s").arg(gpsTestPanel.vehicleManager.datalinkTestSecsRemaining)
-                      : qsTr("DATALINK OFF")
+                      ? qsTr("TURN DATALINK ON")
+                      : qsTr("TURN DATALINK OFF")
                 enabled: gpsTestPanel.vehicleManager.datalinkTestActive
-                         || (gpsTestPanel.vehicleManager.parameterReadyVehicleAvailable && !gpsBenchController.gpsBenchBusy && !gpsTestPanel.pendingTest)
+                         || gpsTestPanel.vehicleManager.parameterReadyVehicleAvailable
                 primary: gpsTestPanel.vehicleManager.datalinkTestActive
                 onClicked: {
                     if (gpsTestPanel.vehicleManager.datalinkTestActive) {

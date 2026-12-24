@@ -1,6 +1,5 @@
 #pragma once
 
-#include <QtCore/QDeadlineTimer>
 #include <QtCore/QElapsedTimer>
 #include <QtCore/QObject>
 #include <QtQmlIntegration/QtQmlIntegration>
@@ -25,7 +24,6 @@ class MultiVehicleManager : public QObject
     Q_PROPERTY(QmlObjectListModel   *selectedVehicles               READ selectedVehicles                                                   CONSTANT)
     Q_PROPERTY(Vehicle              *offlineEditingVehicle          READ offlineEditingVehicle                                              CONSTANT)
     Q_PROPERTY(bool                 datalinkTestActive              READ datalinkTestActive                                                 NOTIFY datalinkTestChanged)
-    Q_PROPERTY(int                  datalinkTestSecsRemaining       READ datalinkTestSecsRemaining                                          NOTIFY datalinkTestChanged)
     Q_PROPERTY(QString              datalinkTestStatus              READ datalinkTestStatus                                                 NOTIFY datalinkTestChanged)
 
 public:
@@ -42,15 +40,16 @@ public:
 
     /// @return Why the datalink loss test can't be started, empty if it can
     Q_INVOKABLE QString datalinkTestBlockReason() const;
-    /// @return Test length in seconds: long enough for the vehicle to detect the loss and execute its failsafe action
-    Q_INVOKABLE int datalinkTestDurationSecs() const;
+    /// @return Seconds until the vehicle is expected to report the datalink loss
+    Q_INVOKABLE int datalinkTestDetectSecs() const;
+    /// @return Why no failsafe is to be expected in the current vehicle state, empty if one is
+    Q_INVOKABLE QString datalinkTestWarning() const;
     /// @return Failsafe action configured on the vehicle
     Q_INVOKABLE QString datalinkTestAction() const;
-    /// Pauses GCS heartbeats so the vehicle sees a datalink loss. Telemetry and manual control are not affected.
+    /// Pauses GCS heartbeats until stopDatalinkTest() so the vehicle sees a datalink loss. Telemetry and manual control are not affected.
     Q_INVOKABLE void startDatalinkTest();
     Q_INVOKABLE void stopDatalinkTest();
     bool datalinkTestActive() const { return _datalinkTestActive; }
-    int datalinkTestSecsRemaining() const;
     QString datalinkTestStatus() const { return _datalinkTestStatus; }
     QmlObjectListModel *vehicles() const { return _vehicles; }
     QmlObjectListModel *selectedVehicles() const { return _selectedVehicles; }
@@ -93,7 +92,7 @@ private:
     QList<int> _ignoreVehicleIds;                   ///< List of vehicle id for which we ignore further communication
     bool _initialized = false;
     bool _datalinkTestActive = false;               ///< true: GCS heartbeats are paused
-    QDeadlineTimer _datalinkTestDeadline;
+    int _datalinkTestDetectSecs = 0;
     QElapsedTimer _datalinkTestElapsed;
     QString _datalinkTestStatus;
     QMetaObject::Connection _datalinkTestConnection;
@@ -101,5 +100,6 @@ private:
     bool _datalinkTestFailsafeSeen = false;
 
     static constexpr int kGCSHeartbeatRateMSecs = 1000;  ///< Heartbeat rate
-    static constexpr int kDatalinkTestMarginSecs = 10;   ///< Time to observe the failsafe action
+    static constexpr int kPX4HeartbeatTimeoutSecs = 3;   ///< PX4 only starts COM_DL_LOSS_T once a link had no heartbeat for 2.5 s
+    static constexpr int kDatalinkTestMarginSecs = 5;    ///< Tolerance before a missing failsafe is reported
 };
